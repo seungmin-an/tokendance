@@ -6,7 +6,7 @@ supervise.sh 는 supervisor.py 의 **크래시**만 복구한다. 래퍼 자체�
 Slack 폴링이 조용히 멈춘다(2026-08-01 3시간 무응답 사고). 이 루프가 그 구멍을 막는다.
 
 판정 기준은 **래퍼 프로세스 생존**뿐이고 tick 신선도는 쓰지 않는다 — 사서 패스가
-ticks 를 13~15분, run_master(타임아웃 없는 subprocess.run)가 그 이상 막는 게 정상이라
+ticks 를 13~15분, run_master(타임아웃 없음)가 그 이상 막는 게 정상이라
 staleness 로는 "죽음"과 "일하는 중"을 구분할 수 없다(실측 정상 공백 최대 50분).
 
 의도적 정지 존중: stop.sh 가 남기는 state/supervisor.stopped 마커가 있으면 손대지 않는다.

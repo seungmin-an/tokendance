@@ -290,8 +290,19 @@ def monitor(root, now=None):
     running_checked = len(TK.list_tasks(root, state="running"))   # 이번 틱에 검사한 워커 수
     acted = handle_fast_crashes(root, now=now)
     dead = health_check(root, now=now)
+    return {
+        "ts": _iso(now),
+        "running_checked": running_checked,
+        "alive_workers": alive_workers(root, now=now),   # transition 적용 후 신선 running 수
+        "transitions": _build_transitions(dead, acted),
+        "new_slack_msgs": poll_slack(root),
+    }
+
+
+def poll_slack(root):
+    """봇 토큰으로 새 DM 을 inbox 로(LLM 없이) 옮기고 새 메시지 수를 반환. 실패 시 0."""
     try:
-        new_msgs = SL.poll_new(root)   # 봇 토큰으로 새 DM 을 inbox 로(LLM 없이). 새 메시지 수.
+        new_msgs = SL.poll_new(root)
         if new_msgs:
             # 수신 즉시 상태요약 ack(LLM 없이, 스크립트만) — ping/pong 느낌. 실제 처리 답변은 마스터가 이어서.
             try:
@@ -303,13 +314,7 @@ def monitor(root, now=None):
     except Exception as e:
         print(f"[supervisor] slack poll error: {e}", file=sys.stderr, flush=True)
         new_msgs = 0
-    return {
-        "ts": _iso(now),
-        "running_checked": running_checked,
-        "alive_workers": alive_workers(root, now=now),   # transition 적용 후 신선 running 수
-        "transitions": _build_transitions(dead, acted),
-        "new_slack_msgs": new_msgs,
-    }
+    return new_msgs
 
 
 def _rotate_ticks(p, max_bytes=MAX_TICKS_BYTES):
@@ -416,7 +421,11 @@ def plan_session(meta, prompt_hash, max_cycles):
     return ("resume", sid)
 
 
-def run_master(root, claude_bin):
+def run_master(root, claude_bin, poll_interval=MONITOR_INTERVAL):
+    """마스터 1사이클을 끝날 때까지(무타임아웃) 돌린다. 반환: 그동안 Slack 으로 받은 새 메시지 수.
+
+    마스터가 오래 블로킹해도(워커 대기 등) Slack 수신·ack 는 poll_interval 마다 계속한다.
+    """
     user_prompt = ("너는 tokendance 마스터다. 시스템 프롬프트의 지침대로 "
                    "정확히 한 번의 관리 사이클을 수행한 뒤 종료하라.")
     sysprompt = PROMPT.build(root, "master")   # prompts/master/*.md 조립
@@ -436,18 +445,26 @@ def run_master(root, claude_bin):
         args += ["--append-system-prompt", sysprompt]   # 새 세션: 프롬프트 주입
 
     env = {**os.environ, "IS_SANDBOX": "1"}  # root 에서 자율 권한 허용에 필수
-    proc = subprocess.run(args, cwd=root, env=env, capture_output=True, text=True)
+    proc = subprocess.Popen(args, cwd=root, env=env, stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE, text=True)
+    polled = 0
+    while True:
+        try:
+            stdout, _ = proc.communicate(timeout=poll_interval)
+            break
+        except subprocess.TimeoutExpired:   # 재호출해도 출력은 유실되지 않는다
+            polled += poll_slack(root)
 
     new_sid = sid
     try:
-        new_sid = json.loads(proc.stdout).get("session_id") or sid
+        new_sid = json.loads(stdout).get("session_id") or sid
     except Exception:
         pass
     cycles = (meta.get("cycles", 0) + 1) if mode == "resume" else 1
     if new_sid:
         _save_session(root, {"id": new_sid, "prompt_hash": phash, "cycles": cycles})
     _log(f"master {mode} (cycle {cycles}/{max_cycles}, session {str(new_sid)[:8]})")
-    return proc
+    return polled
 
 
 def tick(root, claude_bin, run_state=None):
@@ -627,14 +644,17 @@ def main(argv=None):
             print(f"[supervisor] morning gate error: {e}", file=sys.stderr, flush=True)
         if time.monotonic() >= next_master:
             idle = not has_active_work(root)   # 마스터 기동 직전 판정
+            polled = 0
             try:
-                run_master(root, claude_bin)
+                polled = run_master(root, claude_bin, poll_interval=args.monitor_interval)
             except Exception as e:
                 print(f"[supervisor] master error: {e}", file=sys.stderr, flush=True)
             master_interval = next_interval(master_interval, idle, base=args.interval,
                                             max_interval=args.max_interval,
                                             factor=args.backoff_factor)
             next_master = time.monotonic() + master_interval
+            if polled:               # 마스터가 도는 중 받은 DM 은 그 사이클이 못 봤을 수 있다 → 바로 다시 깨운다
+                next_master = 0.0
         time.sleep(args.monitor_interval)
 
 

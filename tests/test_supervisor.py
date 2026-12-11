@@ -443,6 +443,32 @@ class MonitorTickTest(unittest.TestCase):
         self.assertEqual(S.read(self.root, "t1")["state"], "needs_human")
 
 
+class RunMasterPollsSlackTest(unittest.TestCase):
+    """마스터가 블로킹하는 동안에도 Slack 수신이 계속된다(마스터 무타임아웃 블로킹 중 DM 유실 방지)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = self.tmp.name
+        os.makedirs(os.path.join(self.root, "prompts", "master"))
+        with open(os.path.join(self.root, "prompts", "master", "01.md"), "w") as f:
+            f.write("master\n")
+        self.claude = os.path.join(self.root, "fake-claude")
+        with open(self.claude, "w") as f:
+            f.write("#!/bin/sh\nsleep 0.5\necho '{\"session_id\": \"s1\"}'\n")
+        os.chmod(self.claude, 0o755)
+        self._orig_poll = SV.poll_slack
+        SV.poll_slack = lambda root: 1
+
+    def tearDown(self):
+        SV.poll_slack = self._orig_poll
+        self.tmp.cleanup()
+
+    def test_polls_while_master_runs(self):
+        polled = SV.run_master(self.root, self.claude, poll_interval=0.1)
+        self.assertGreaterEqual(polled, 1)
+        self.assertEqual(SV._load_session(self.root)["id"], "s1")
+
+
 class RecordTickTest(unittest.TestCase):
     """record_tick / read_metrics: jsonl append + metrics 스냅샷(criteria #3,#4)."""
 
